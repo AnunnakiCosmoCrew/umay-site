@@ -675,6 +675,11 @@
   let connected = false;
   let busy = false;
 
+  // #537: the longest "Bağlanılıyor…" may last. A start can succeed and the assistant still never
+  // join the room, and nothing else ends that wait: no BotReady and no error ever comes.
+  const CONNECT_LIMIT_S = 25;
+  let connectTimer = 0, attempt = 0, stallReported = false;
+
   function setOrb(state) { orb.className = "orb-wrap " + state; }
   function setStatus(text, isErr = false) {
     statusEl.textContent = text;
@@ -789,6 +794,8 @@
     setOrb("connecting");
     setStatus("Bağlanılıyor…");
     hintEl.textContent = "";
+    const mine = ++attempt; // no longer equal to `attempt` once this start was given up
+    connectTimer = setTimeout(connectTimedOut, CONNECT_LIMIT_S * 1000);
 
     // Prime playback inside the click gesture: the bot's track arrives seconds later,
     // outside the gesture, and stricter autoplay policies (Safari) would block it then.
@@ -806,6 +813,7 @@
     } else {
       transport = new SmallWebRTCTransport();
     }
+    if (mine !== attempt) return;
 
     client = new PipecatClient({ transport, enableMic: true, enableCam: false });
 
@@ -820,6 +828,7 @@
     });
 
     client.on(RTVIEvent.BotReady, () => {
+      clearTimeout(connectTimer);
       connected = true;
       callTurns = []; lastTurn = null; callStartedAt = Date.now();
       busy = false;
@@ -862,6 +871,7 @@
       if (!data) return;
       if (data.type === "umay-voice-warming") {
         voiceWarming = true;
+        clearTimeout(connectTimer); // the assistant is there; the server caps this wait itself
         const min = Math.max(1, Math.round((Number(data.eta_s) || 240) / 60));
         setOrb("connecting");
         setStatus(`Hat hazırlanıyor, yaklaşık ${min} dakika. Lütfen sayfadan ayrılmayın; Umay hazır olunca sizi selamlayacak.`);
@@ -932,8 +942,10 @@
       } else {
         connectParams = { webrtcRequestParams: { endpoint: `${BOT_URL}/api/offer` } };
       }
+      if (mine !== attempt) return;
       await client.connect(connectParams);
     } catch (e) {
+      if (mine !== attempt) return;
       console.error(e);
       const msg = String(e?.message ?? e);
       if (msg.includes("Permission") || msg.includes("NotAllowed")) {
@@ -964,6 +976,27 @@
     }
   }
 
+  function connectTimedOut() {
+    attempt++;
+    client?.removeAllListeners(); // a late BotReady or Disconnected must not touch the page
+    client?.disconnect().catch(() => {}); // leaves the room
+    botAudio.srcObject = null;
+    console.warn(`call not ready after ${CONNECT_LIMIT_S} s`);
+    reportStall();
+    resetUI("Görüşme başlatılamadı. Tekrar denemek için yeşil tuşa basın.", true);
+    hintEl.innerHTML =
+      'Sorun sürerse bize yazın: <a href="mailto:contact@umayconnect.org">contact@umayconnect.org</a>';
+  }
+
+  // #537: slot mode only, the one place this page reports calls. Fixed text, nothing of the
+  // caller's. Once per page load, because a slot keeps only a few call records.
+  function reportStall() {
+    if (stallReported || !SLOT || REMOTE || OPERATOR) return;
+    stallReported = true;
+    const text = `[Sayfa kaydı] Görüşme başlamadı: asistan ${CONNECT_LIMIT_S} saniyede hazır olmadı.`;
+    postTranscript(CONNECT_LIMIT_S, [{ role: "user", text, t: CONNECT_LIMIT_S }]);
+  }
+
   function guidedSessionOnly() {
     resetUI("Canlı demo şu anda yalnızca planlı tanıtım oturumlarında açık.", true);
     hintEl.innerHTML =
@@ -976,6 +1009,7 @@
   }
 
   function resetUI(message, isErr = false) {
+    clearTimeout(connectTimer);
     const wasConnected = connected;
     connected = false;
     busy = false;
@@ -997,6 +1031,10 @@
   function sendTranscript() {
     const turns = callTurns.filter((x) => x.text), seconds = Math.round((Date.now() - callStartedAt) / 1000);
     callTurns = []; lastTurn = null;
+    postTranscript(seconds, turns);
+  }
+
+  function postTranscript(seconds, turns) {
     loadSlotApi().then((api) => {
       if (!api) return;
       fetch(`${api}/slot/${encodeURIComponent(SLOT)}/transcript`, {
